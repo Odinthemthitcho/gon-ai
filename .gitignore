@@ -1,0 +1,39 @@
+# Python & Virtual Environment
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+
+# Build, PyInstaller & Installer outputs (distributed via GitHub Releases)
+build/
+dist/
+packaging/gon_ai.ico
+*.spec.bak
+
+# Tests & Caches
+.pytest_cache/
+.coverage
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+
+# Local runtime data, databases, logs & encrypted secrets (NEVER commit)
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.log
+settings.json
+.env
+.env.*
+
+# OS & Editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/

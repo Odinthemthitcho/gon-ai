@@ -1,0 +1,15 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gon-ai"
+version = "1.0.0"
+description = "GỌN AI — Phần mềm quản lý dữ liệu cá nhân thông minh trên Windows"
+requires-python = ">=3.11"
+readme = "docs/USER_GUIDE.md"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+addopts = "-q"
