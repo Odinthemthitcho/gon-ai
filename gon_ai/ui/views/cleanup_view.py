@@ -1,15 +1,17 @@
-"""6. Dọn dẹp hệ thống — Phân tích file rác chuyên sâu theo đúng 4 nhóm, xem chi tiết, bỏ qua và chuyển Recycle Bin."""
+"""6. Dọn dẹp hệ thống 2.0 — Cloud AI thẩm định 4 nhóm theo bằng chứng thực tế, tự dọn an toàn 1 chạm vào Windows Recycle Bin."""
 
 from __future__ import annotations
 
 import os
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QHeaderView,
     QLabel,
+    QLineEdit,
+    QProgressBar,
     QPushButton,
     QTabWidget,
     QTableWidget,
@@ -29,6 +31,8 @@ _RISK_VI = {"low": "Thấp", "medium": "Trung bình", "high": "Cao", "protected"
 
 
 class CleanupView(QWidget):
+    _progress_signal = Signal(str)
+
     def __init__(self, controller, parent=None) -> None:
         super().__init__(parent)
         self.controller = controller
@@ -36,41 +40,126 @@ class CleanupView(QWidget):
         self._tier_tables: dict[int, QTableWidget] = {}
         self._tier_data: dict[int, list[dict]] = {1: [], 2: [], 3: [], 4: []}
 
+        self._progress_signal.connect(self._on_progress_text)
+
         lay = QVBoxLayout(self)
         lay.setContentsMargins(24, 20, 24, 20)
         lay.setSpacing(12)
 
-        # Header (Hàng 1: Tiêu đề; Hàng 2: Thanh hành động — không bị cắt chữ ở 1366px)
-        lbl = QLabel("Dọn dẹp hệ thống thông minh")
+        # Header + trạng thái Cloud AI trực tiếp
+        hdr = QHBoxLayout()
+        t_col = QVBoxLayout()
+        t_col.setSpacing(2)
+        lbl = QLabel("Dọn dẹp hệ thống bằng AI")
         lbl.setObjectName("PageTitle")
-        sub = QLabel("Phân loại 4 nhóm theo bằng chứng thực tế — không đánh giá tệp là rác chỉ vì cũ, lớn hay ít dùng.")
+        sub = QLabel(
+            "Cloud AI thẩm định từng tệp nghi rác theo 4 nhóm bằng chứng thực tế — chỉ chuyển vào Windows Recycle Bin, tuyệt đối không xóa vĩnh viễn."
+        )
         sub.setObjectName("PageSubtitle")
         sub.setWordWrap(True)
-        lay.addWidget(lbl)
-        lay.addWidget(sub)
+        t_col.addWidget(lbl)
+        t_col.addWidget(sub)
+
+        self.btn_ai_badge = QPushButton(" Cloud AI")
+        self.btn_ai_badge.setObjectName("PillButton")
+        self.btn_ai_badge.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_ai_badge.setToolTip("Nhấn để kiểm tra hoặc đổi cấu hình Cloud AI")
+        self.btn_ai_badge.clicked.connect(lambda: self.controller.navigate_requested.emit("settings"))
+
+        hdr.addLayout(t_col, 1)
+        hdr.addWidget(self.btn_ai_badge, 0, Qt.AlignmentFlag.AlignTop)
+        lay.addLayout(hdr)
+
+        # Bảng điều khiển AI dọn dẹp (2 hàng thoáng rộng ở 1366px)
+        ctrl_card = QFrame()
+        ctrl_card.setObjectName("Card")
+        c_outer = QVBoxLayout(ctrl_card)
+        c_outer.setContentsMargins(16, 12, 16, 12)
+        c_outer.setSpacing(10)
 
         act_row = QHBoxLayout()
         act_row.setSpacing(8)
-        self.btn_scan = QPushButton(" Phân tích tệp rác")
-        self.btn_scan.setObjectName("PrimaryButton")
+        self.btn_ai_auto_clean = QPushButton(" AI tự quét && dọn an toàn")
+        self.btn_ai_auto_clean.setObjectName("PrimaryButton")
+        self.btn_ai_auto_clean.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_ai_auto_clean.setToolTip(
+            "Quét tệp mới -> Cloud AI thẩm định 4 nhóm -> Tự động chuyển các mục rác Nhóm 1 an toàn vào Windows Recycle Bin"
+        )
+        self.btn_ai_auto_clean.clicked.connect(self.run_ai_auto_cleanup)
+
+        self.btn_scan = QPushButton(" AI phân tích trước")
+        self.btn_scan.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_scan.setToolTip("Để Cloud AI phân tích 4 nhóm rác và hiển thị cho bạn xem kỹ trước khi dọn")
         self.btn_scan.clicked.connect(self.run_junk_scan)
 
         self.btn_ignore = QPushButton(" Bỏ qua && Giữ lại")
+        self.btn_ignore.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_ignore.clicked.connect(self.ignore_selected)
 
-        self.btn_clean = QPushButton(" Dọn mục đã chọn (Thùng rác)")
+        self.btn_clean = QPushButton(" Dọn mục đã chọn")
         self.btn_clean.setObjectName("DangerButton")
+        self.btn_clean.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_clean.clicked.connect(self.clean_selected)
 
+        act_row.addWidget(self.btn_ai_auto_clean)
         act_row.addWidget(self.btn_scan)
         act_row.addWidget(self.btn_ignore)
         act_row.addWidget(self.btn_clean)
         act_row.addStretch()
-        lay.addLayout(act_row)
+        c_outer.addLayout(act_row)
+
+        instr_row = QHBoxLayout()
+        instr_row.setSpacing(8)
+        self.ed_instruction = QLineEdit()
+        self.ed_instruction.setPlaceholderText(
+            "Chỉ dẫn cho AI dọn dẹp (tùy chọn) — VD: Giữ lại toàn bộ tệp PDF và bộ cài VSCode, chỉ dọn file tạm & bản trùng…"
+        )
+        self.ed_instruction.returnPressed.connect(self.run_ai_auto_cleanup)
+        instr_row.addWidget(QLabel("Chỉ dẫn AI:"))
+        instr_row.addWidget(self.ed_instruction, 1)
+        c_outer.addLayout(instr_row)
+        lay.addWidget(ctrl_card)
+
+        # Thanh tiến trình trực tiếp
+        self.progress_row = QFrame()
+        self.progress_row.setObjectName("SubtleCard")
+        pr_lay = QHBoxLayout(self.progress_row)
+        pr_lay.setContentsMargins(14, 8, 14, 8)
+        pr_lay.setSpacing(12)
+        self.prog_bar = QProgressBar()
+        self.prog_bar.setRange(0, 0)
+        self.prog_bar.setFixedWidth(130)
+        self.prog_bar.setFixedHeight(7)
+        self.prog_bar.setTextVisible(False)
+        self.lbl_progress = QLabel("AI đang kiểm tra…")
+        self.lbl_progress.setStyleSheet("font-weight: 600; font-size: 12.5px;")
+        pr_lay.addWidget(self.prog_bar)
+        pr_lay.addWidget(self.lbl_progress, 1)
+        self.progress_row.hide()
+        lay.addWidget(self.progress_row)
+
+        # Thẻ nhận định tóm tắt từ Cloud AI
+        self.ai_note_card = QFrame()
+        self.ai_note_card.setObjectName("SubtleCard")
+        an_lay = QHBoxLayout(self.ai_note_card)
+        an_lay.setContentsMargins(14, 9, 14, 9)
+        an_lay.setSpacing(10)
+        self.lbl_ai_note = QLabel()
+        self.lbl_ai_note.setWordWrap(True)
+        self.lbl_ai_note.setStyleSheet("font-size: 12.5px; font-weight: 500;")
+        self.btn_open_trash = QPushButton("Xem Thùng rác")
+        self.btn_open_trash.setObjectName("PillButton")
+        self.btn_open_trash.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_open_trash.clicked.connect(lambda: self.controller.navigate_requested.emit("trash"))
+        an_lay.addWidget(self.lbl_ai_note, 1)
+        an_lay.addWidget(self.btn_open_trash)
+        self.ai_note_card.hide()
+        lay.addWidget(self.ai_note_card)
 
         # Thanh tóm tắt 4 nhóm
-        self.lbl_summary = QLabel("Chưa có dữ liệu phân tích. Nhấn 'Phân tích tệp rác' để kiểm tra các thư mục quản lý.")
+        self.lbl_summary = QLabel("Nhấn 'AI tự quét & dọn an toàn' để AI tự kiểm tra & dọn rác vào Thùng rác, hoặc nhấn 'AI phân tích trước' để xem 4 nhóm.")
         self.lbl_summary.setObjectName("SecondaryLabel")
+        self.lbl_summary.setWordWrap(True)
         lay.addWidget(self.lbl_summary)
 
         # 4 Tab tương ứng 4 Nhóm bắt buộc
@@ -99,8 +188,10 @@ class CleanupView(QWidget):
 
             tbl = QTableWidget(0, 9)
             tbl.verticalHeader().setVisible(False)
+            tbl.verticalHeader().setDefaultSectionSize(34)
+            tbl.setShowGrid(False)
             tbl.setHorizontalHeaderLabels([
-                "Chọn", "Tên tệp", "Dung lượng", "Ngày sửa", "Lý do phát hiện",
+                "Chọn", "Tên tệp", "Dung lượng", "Ngày sửa", "Lý do AI / Bằng chứng",
                 "Tin cậy", "Nguy cơ", "Giải phóng", "Đề xuất",
             ])
             tbl.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
@@ -111,10 +202,9 @@ class CleanupView(QWidget):
             tbl.horizontalHeader().setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
             tbl.horizontalHeader().setSectionResizeMode(6, QHeaderView.ResizeMode.ResizeToContents)
             tbl.horizontalHeader().setSectionResizeMode(7, QHeaderView.ResizeMode.ResizeToContents)
-            tbl.horizontalHeader().setSectionResizeMode(8, QHeaderView.ResizeMode.Interactive)
+            tbl.horizontalHeader().setSectionResizeMode(8, QHeaderView.ResizeMode.Stretch)
             tbl.setColumnWidth(1, 135)
-            tbl.setColumnWidth(4, 215)
-            tbl.setColumnWidth(8, 130)
+            tbl.setColumnWidth(4, 235)
             tbl.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
             tbl.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
             tbl.setAlternatingRowColors(True)
@@ -132,22 +222,148 @@ class CleanupView(QWidget):
 
         lay.addWidget(self.tabs, 1)
 
+    def _on_progress_text(self, msg: str) -> None:
+        self.lbl_progress.setText(msg)
+        self.lbl_summary.setText(msg)
+
+    def _set_busy(self, busy: bool) -> None:
+        self.btn_ai_auto_clean.setEnabled(not busy)
+        self.btn_scan.setEnabled(not busy)
+        self.btn_ignore.setEnabled(not busy)
+        self.btn_clean.setEnabled(not busy)
+        self.ed_instruction.setEnabled(not busy)
+        self.progress_row.setVisible(busy)
+
     def run_junk_scan(self) -> None:
-        self.btn_scan.setEnabled(False)
-        self.lbl_summary.setText("Đang phân tích sâu tệp rác trên các thư mục được cấp phép…")
+        """Chế độ AI phân tích & thẩm định 4 nhóm trước (chưa xóa ngay)."""
+        self._start_ai_cleanup_flow(auto_clean_safe=False)
+
+    def run_ai_auto_cleanup(self) -> None:
+        """Chế độ 1 chạm: Quét mới -> Cloud AI thẩm định 4 nhóm -> Tự chuyển Nhóm 1 an toàn vào Windows Recycle Bin."""
+        self._start_ai_cleanup_flow(auto_clean_safe=True)
+
+    def _start_ai_cleanup_flow(self, *, auto_clean_safe: bool) -> None:
+        roots = self.controller.repo.list_roots()
+        if not roots:
+            self.controller.toast_requested.emit("Hãy thêm ít nhất một thư mục trước khi cho AI dọn dẹp.", "warning", None)
+            return
+
+        self._set_busy(True)
+        instruction = self.ed_instruction.text().strip()
 
         def _work():
-            self.controller.dup_detector.scan_all()
-            return self.controller.junk_detector.analyze()
+            # 1. Quét nhanh cập nhật tệp mới trên các thư mục được cấp phép
+            for idx, r in enumerate(roots, start=1):
+                self._progress_signal.emit(f"Đang quét nhanh tệp mới trong '{r['display_name']}' ({idx}/{len(roots)})…")
+                self.controller.indexer.index_root(
+                    int(r["id"]),
+                    r["path"],
+                    run_ocr=False,
+                    use_llm=False,
+                )
 
-        def _done(_findings):
-            self.btn_scan.setEnabled(True)
+            # 2. Quét trùng lặp 4 cấp + bằng chứng rác 4 nhóm + Cloud AI thẩm định
+            self._progress_signal.emit("Đang xác minh trùng lặp SHA-256 & 4 nhóm tệp rác…")
+            self.controller.dup_detector.scan_all()
+            findings = self.controller.junk_detector.analyze(
+                use_llm=True,
+                custom_instruction=instruction,
+                on_progress=self._progress_signal.emit,
+            )
+            ai_summary = self.controller.junk_detector.last_ai_summary
+            ai_model = self.controller.junk_detector.last_ai_model
+
+            cleaned_count = 0
+            reclaimed_bytes = 0
+
+            # 3. Nếu người dùng chọn 1 chạm "AI tự quét & dọn an toàn" -> chuyển Nhóm 1 rủi ro thấp vào Recycle Bin
+            if auto_clean_safe:
+                safe_targets = [
+                    f for f in findings
+                    if f.tier == 1
+                    and f.risk_level == "low"
+                    and not f.is_ignored
+                    and os.path.exists(f.target_path)
+                ]
+                if safe_targets:
+                    self._progress_signal.emit(
+                        f"AI đang chuyển an toàn {len(safe_targets)} mục rác Nhóm 1 vào Windows Recycle Bin…"
+                    )
+                    ops = [
+                        PlannedOperation(
+                            action="trash",
+                            old_path=f.target_path,
+                            expected_size=f.size_bytes if not f.is_dir else None,
+                            reason=f.reason,
+                        )
+                        for f in safe_targets
+                    ]
+                    res = self.controller.txn_manager.execute_batch(
+                        "cleanup",
+                        f"AI tự dọn an toàn {len(ops)} tệp rác vào Windows Recycle Bin",
+                        ops,
+                    )
+                    cleaned_count = res.succeeded
+                    reclaimed_bytes = res.reclaimed_bytes
+                    # Cập nhật lại chỉ mục rác sau khi dọn
+                    self.controller.junk_detector.analyze(use_llm=False)
+
+            return cleaned_count, reclaimed_bytes, ai_summary, ai_model, auto_clean_safe
+
+        def _done(result):
+            cleaned_count, reclaimed_bytes, ai_summary, ai_model, was_auto = result
+            self._set_busy(False)
             self.refresh()
             self.controller.data_changed.emit()
+            self.controller.notifications_changed.emit()
 
-        self.controller.run_async(_work, on_done=_done)
+            if was_auto and cleaned_count > 0:
+                note = (
+                    f"[{ai_model}] AI đã dọn an toàn {cleaned_count} mục ({format_size(reclaimed_bytes)}) "
+                    f"vào Windows Recycle Bin (có thể khôi phục bất kỳ lúc nào)."
+                )
+                if ai_summary:
+                    note = f"{note} {ai_summary}"
+                self.lbl_ai_note.setText(note)
+                self.ai_note_card.show()
+                self.controller.toast_requested.emit(
+                    f"AI đã dọn an toàn {cleaned_count} tệp rác ({format_size(reclaimed_bytes)}) vào Thùng rác Windows!",
+                    "success",
+                    None,
+                )
+            elif was_auto:
+                note = f"[{ai_model}] {ai_summary}" if ai_summary else f"[{ai_model}] Không phát hiện thêm mục rác Nhóm 1 an toàn nào cần dọn."
+                self.lbl_ai_note.setText(note)
+                self.ai_note_card.show()
+                self.controller.toast_requested.emit(
+                    "Máy bạn đã sạch tệp rác an toàn Nhóm 1! (Kiểm tra Nhóm 2 nếu muốn xem mục cần duyệt tay).",
+                    "info",
+                    None,
+                )
+            else:
+                if ai_summary:
+                    self.lbl_ai_note.setText(f"[{ai_model}] {ai_summary}")
+                    self.ai_note_card.show()
+                self.controller.toast_requested.emit(
+                    f"AI đã hoàn tất thẩm định 4 nhóm tệp rác [{ai_model}].",
+                    "info",
+                    None,
+                )
+
+        def _err(msg: str):
+            self._set_busy(False)
+            self.lbl_summary.setText(f"Lỗi khi AI dọn dẹp: {msg}")
+            self.controller.toast_requested.emit(f"Lỗi khi AI dọn dẹp: {msg}", "danger", None)
+
+        self.controller.run_async(_work, on_done=_done, on_error=_err)
 
     def refresh(self) -> None:
+        st = self.controller.ai_provider.probe_status()
+        self.btn_ai_badge.setText(f" {st.label}")
+        self.btn_ai_badge.setProperty("active", st.active_backend in ("gemini", "openai_compat"))
+        self.btn_ai_badge.style().unpolish(self.btn_ai_badge)
+        self.btn_ai_badge.style().polish(self.btn_ai_badge)
+
         all_rows = self.controller.junk_detector.list_findings(include_ignored=False)
         by_tier: dict[int, list[dict]] = {1: [], 2: [], 3: [], 4: []}
         for r in all_rows:
@@ -161,7 +377,7 @@ class CleanupView(QWidget):
         self.lbl_summary.setText(
             f"Nhóm 1 (An toàn): {len(by_tier[1])} mục ({format_size(t1_b)})  ·  "
             f"Nhóm 2 (Xem xét): {len(by_tier[2])} mục ({format_size(t2_b)})  ·  "
-            f"Nhóm 3 (Lưu trữ): {len(by_tier[3])} mục  ·  "
+            f"Nhóm 3 (Lưu trữ / Giữ): {len(by_tier[3])} mục  ·  "
             f"Nhóm 4 (Bảo vệ): {len(by_tier[4])} mục"
         )
 
@@ -286,6 +502,8 @@ class CleanupView(QWidget):
 
     def apply_theme(self, p: ThemePalette) -> None:
         self._palette = p
-        self.btn_scan.setIcon(get_svg_icon("cleanup", "#FFFFFF", 15))
+        self.btn_ai_badge.setIcon(get_svg_icon("cpu", p.accent_primary, 15))
+        self.btn_ai_auto_clean.setIcon(get_svg_icon("cleanup", "#FFFFFF", 15))
+        self.btn_scan.setIcon(get_svg_icon("search", p.text_primary, 15))
         self.btn_ignore.setIcon(get_svg_icon("shield", p.text_primary, 15))
         self.btn_clean.setIcon(get_svg_icon("trash", p.danger, 15))

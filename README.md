@@ -33,7 +33,7 @@
   - **Auto-Fallback thông minh**: tự động chuyển sang model dự phòng khi gặp `HTTP 503` / `429` / `Timeout`, và fallback mượt về **Offline NLP v2 + k-NN + TF-IDF Cosine Clustering** khi ngoại tuyến.
   - Mọi API Key được mã hóa bằng **Windows DPAPI** (`CryptProtectData`), không bao giờ lưu văn bản thô.
 - **14 màn hình đầy đủ & Trợ lý AI tiếng Việt**:
-  - Tổng quan dữ liệu, Trình quản lý file (nhiều tab & chia đôi), Sắp xếp thông minh (xem trước Trước/Sau), Trợ lý AI tiếng Việt, Tìm kiếm thông minh (FTS5 + FAISS không dấu/có dấu), Dọn dẹp hệ thống 4 nhóm, File trùng lặp 4 cấp (loại trừ NTFS hardlink), Phân tích dung lượng Treemap đi sâu, Tài liệu gần đây, Tệp yêu thích, Tự động hóa Watchdog, Lịch sử hoạt động (Undo/Redo + phục hồi mất điện), Thùng rác & Cài đặt.
+  - Tổng quan dữ liệu, Trình quản lý file (nhiều tab & chia đôi), **Sắp xếp thông minh bằng AI** (nút 1 chạm *AI tự sắp xếp ngay*, Cloud Vision nhìn ảnh, ô chỉ dẫn tiếng Việt & xem trước Trước/Sau), Trợ lý AI tiếng Việt, Tìm kiếm thông minh (FTS5 + FAISS không dấu/có dấu), **Dọn dẹp hệ thống bằng AI** (nút 1 chạm *AI tự quét & dọn an toàn* vào Recycle Bin, thẩm định 4 nhóm theo chỉ dẫn tiếng Việt), File trùng lặp 4 cấp (loại trừ NTFS hardlink), Phân tích dung lượng Treemap đi sâu, Tài liệu gần đây, Tệp yêu thích, Tự động hóa Watchdog, Lịch sử hoạt động (Undo/Redo + phục hồi mất điện), Thùng rác & Cài đặt.
 - **An toàn dữ liệu tuyệt đối**:
   - Mọi thao tác dọn dẹp chỉ chuyển vào **Windows Recycle Bin** qua `send2trash` (tuyệt đối không xóa vĩnh viễn ngầm).
   - Tự động bảo vệ `C:\Windows`, `Program Files`, `ProgramData`, `Registry`, thư mục đồng bộ `OneDrive` / `Google Drive` và toàn bộ kho mã nguồn `.git`.
@@ -55,7 +55,7 @@ python -m venv .venv
 .\.venv\Scripts\python.exe run.py
 ```
 
-### Chạy bộ kiểm thử tự động (27/27 tests)
+### Chạy bộ kiểm thử tự động (29/29 tests)
 ```powershell
 .\.venv\Scripts\python.exe -m pytest tests -v
 ```

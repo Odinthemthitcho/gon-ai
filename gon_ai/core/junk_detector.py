@@ -10,10 +10,11 @@ import os
 from pathlib import Path
 import re
 import time
+from typing import Callable
 
-from gon_ai.ai.provider import strip_vietnamese_accents
+from gon_ai.ai.provider import AIProviderManager, strip_vietnamese_accents
 from gon_ai.config.logging_setup import get_logger
-from gon_ai.constants import LOG_EXTS, PARTIAL_DOWNLOAD_EXTS, TEMP_EXTS
+from gon_ai.constants import LOG_EXTS, PARTIAL_DOWNLOAD_EXTS, TEMP_EXTS, format_size
 from gon_ai.core.duplicate_detector import hamming_distance_hex
 from gon_ai.db.database import DatabaseManager
 from gon_ai.db.repositories import FileRepository
@@ -77,10 +78,14 @@ class JunkDetector:
         db: DatabaseManager,
         repo: FileRepository,
         permissions: PermissionManager,
+        ai_provider: AIProviderManager | None = None,
     ) -> None:
         self.db = db
         self.repo = repo
         self.permissions = permissions
+        self.ai_provider = ai_provider
+        self.last_ai_summary: str = ""
+        self.last_ai_model: str = "offline-rules"
 
     def _load_never_delete_rules(self) -> set[str]:
         rows = self.db.query_all(
@@ -88,8 +93,16 @@ class JunkDetector:
         )
         return {os.path.normcase(r["pattern_key"]) for r in rows}
 
-    def analyze(self) -> list[JunkFinding]:
+    def analyze(
+        self,
+        *,
+        use_llm: bool = False,
+        custom_instruction: str = "",
+        on_progress: Callable[[str], None] | None = None,
+    ) -> list[JunkFinding]:
         now = time.time()
+        self.last_ai_summary = ""
+        self.last_ai_model = "offline-rules"
         never_delete = self._load_never_delete_rules()
 
         # Giữ nguyên trạng thái is_ignored cho những path người dùng đã chủ động bỏ qua
@@ -534,8 +547,85 @@ class JunkDetector:
                     )
                 )
 
-        # Lưu vào SQLite
+        # Bước AI Thẩm định thông minh (nếu bật use_llm và có Cloud AI đang hoạt động)
         findings = sorted(findings_map.values(), key=lambda x: (x.tier, -x.size_bytes, x.file_name.lower()))
+        if use_llm and self.ai_provider is not None and self.ai_provider.has_live_llm():
+            auditable = [f for f in findings if f.tier in (1, 2) and not f.is_ignored]
+            if auditable:
+                st = self.ai_provider.probe_status()
+                # Lấy đoạn trích nội dung thực tế từ SQLite để AI thẩm định chính xác
+                snip_map: dict[int, str] = {}
+                fids = [f.file_id for f in auditable if f.file_id is not None]
+                if fids:
+                    placeholders = ",".join("?" for _ in fids)
+                    for row_c in self.db.query_all(
+                        f"SELECT file_id, extracted_text FROM file_contents WHERE file_id IN ({placeholders})",
+                        tuple(fids),
+                    ):
+                        snip_map[int(row_c["file_id"])] = str(row_c.get("extracted_text") or "")[:240]
+
+                chunk_sz = 25
+                chunks = [auditable[i : i + chunk_sz] for i in range(0, min(len(auditable), 125), chunk_sz)]
+                summaries: list[str] = []
+                for c_idx, chunk in enumerate(chunks, start=1):
+                    if on_progress:
+                        on_progress(f"Cloud AI ({st.label}) đang thẩm định an toàn lô {c_idx}/{len(chunks)} ({len(chunk)} mục)…")
+                    payload = [
+                        {
+                            "idx": idx,
+                            "name": f.file_name,
+                            "size": format_size(f.size_bytes),
+                            "mtime": f.mtime_iso,
+                            "tier": f.tier,
+                            "cat": f.category,
+                            "rule_reason": f.reason,
+                            "parent": os.path.basename(os.path.dirname(f.target_path)),
+                            "snippet": snip_map.get(f.file_id, "") if f.file_id else "",
+                        }
+                        for idx, f in enumerate(chunk)
+                    ]
+                    verdicts, c_summary, m_used = self.ai_provider.audit_cleanup_candidates_llm(
+                        payload,
+                        custom_instruction=custom_instruction,
+                    )
+                    if verdicts:
+                        self.last_ai_model = f"Cloud AI ({m_used})"
+                        if c_summary:
+                            summaries.append(c_summary)
+                        for idx, f in enumerate(chunk):
+                            v = verdicts.get(idx)
+                            if not v:
+                                continue
+                            verdict = v["verdict"]
+                            ai_reason = str(v.get("reason") or f.reason).strip()[:120]
+                            ai_action = str(v.get("action") or f.recommended_action).strip()[:48]
+                            ai_conf = min(max(float(v.get("confidence", f.confidence)), 0.50), 0.98)
+
+                            if verdict == "keep":
+                                # AI khuyên giữ lại -> hạ khỏi Nhóm 1/2 sang Nhóm 3/an toàn, không tự động dọn!
+                                f.tier = 3
+                                f.risk_level = "protected"
+                                f.reclaimable_bytes = 0
+                                f.confidence = round(ai_conf, 2)
+                                f.reason = f"[AI giữ lại] {ai_reason}"
+                                f.recommended_action = ai_action or "AI khuyên giữ lại"
+                            elif verdict == "clean":
+                                f.confidence = round(ai_conf, 2)
+                                f.reason = f"[AI] {ai_reason}"
+                                f.recommended_action = ai_action or "AI xác nhận → Thùng rác"
+                                # Nếu AI xác nhận an toàn cao (>= 0.88) cho mục rủi ro thấp -> thăng lên Nhóm 1 để AI tự dọn an toàn
+                                if f.tier == 2 and ai_conf >= 0.88 and f.risk_level == "low":
+                                    f.tier = 1
+                            else:  # review
+                                f.tier = 2
+                                f.confidence = round(ai_conf, 2)
+                                f.reason = f"[AI xem xét] {ai_reason}"
+                                f.recommended_action = ai_action or "Cần kiểm tra trước khi dọn"
+                if summaries:
+                    self.last_ai_summary = " ".join(summaries)[:260]
+                findings.sort(key=lambda x: (x.tier, -x.size_bytes, x.file_name.lower()))
+
+        # Lưu vào SQLite
         with self.db.transaction() as conn:
             conn.execute("DELETE FROM junk_findings")
             for f in findings:

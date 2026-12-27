@@ -132,7 +132,7 @@ class AppController(QObject):
             self.settings.naming,
         )
         self.dup_detector = DuplicateDetector(self.db, self.repo, self.search_engine)
-        self.junk_detector = JunkDetector(self.db, self.repo, self.permissions)
+        self.junk_detector = JunkDetector(self.db, self.repo, self.permissions, ai_provider=self.ai_provider)
         self.storage_analyzer = StorageAnalyzer(self.db, self.repo)
         self.habit_learner = HabitLearner(self.db)
         self.assistant = ConversationalAssistant(

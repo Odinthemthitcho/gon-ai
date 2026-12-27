@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import datetime
 import json
 import os
 from pathlib import Path
 import re
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 
@@ -649,6 +650,8 @@ class SmartOrganizeEngine:
         force_rename_all: bool = False,
         only_unclassified: bool = False,
         use_llm: bool = True,
+        custom_instruction: str = "",
+        on_progress: Callable[[str], None] | None = None,
     ) -> OrganizePlan:
         root_row = self.db.query_one("SELECT * FROM managed_roots WHERE id = ?", (root_id,))
         if not root_row:
@@ -763,33 +766,131 @@ class SmartOrganizeEngine:
                 row_entry[4] = max(row_entry[4], 0.80)
                 row_entry[5] = f"Phân cụm ngữ nghĩa tự động: {discovered_clusters[fid]}"
 
-        # Bước 3: Tăng cường bằng LLM cục bộ (Ollama qwen2.5:3b) theo lô để hợp nhất cây thư mục thông minh nhất!
+        # Bước 3: Tăng cường toàn diện bằng Cloud AI (Gemini 2.5 + Vision nhìn ảnh / Groq / OpenRouter / DeepSeek / OpenAI)!
         llm_overrides: dict[int, dict] = {}
-        used_model_label = "AI Cục bộ (Hybrid NLP v2 + Clustering)"
-        if use_llm and self.ai_provider.has_live_llm():
-            batch_payload = []
+        used_model_label = "Offline NLP v2 (Hybrid Clustering)"
+        live_status = self.ai_provider.probe_status() if use_llm else None
+        if use_llm and live_status and live_status.active_backend in ("gemini", "openai_compat"):
+            vision_candidates: list[tuple[dict, str, str]] = []
+            batch_payload: list[dict] = []
+
             for r, top, sub, role, conf, reason in prelim:
-                # Không ghi đè quy tắc người dùng đã trực tiếp dạy trong HabitLearner
-                if conf >= 0.95 and reason.startswith("Áp dụng quy tắc đã học"):
+                # Tôn trọng tuyệt đối quy tắc người dùng đã trực tiếp dạy trong HabitLearner (trừ khi có yêu cầu tùy chỉnh mới)
+                if not custom_instruction.strip() and conf >= 0.95 and reason.startswith("Áp dụng quy tắc đã học"):
                     continue
                 hint_f = os.path.join(top, sub) if sub else top
+                text_snip = (r.get("extracted_text") or r.get("ai_summary") or "").strip()
+                # Ảnh -> đưa thẳng qua Cloud Vision để AI nhìn trực tiếp hình ảnh (biên lai, Zalo, chụp màn hình, sơ đồ)!
+                if (
+                    live_status.vision_available
+                    and r["category"] == "image"
+                    and os.path.isfile(r["path"])
+                    and len(vision_candidates) < 16
+                ):
+                    vision_candidates.append((r, hint_f, r["name"]))
+                    continue
+
+                meta_str = ""
+                if r.get("metadata_json"):
+                    try:
+                        m = json.loads(r["metadata_json"])
+                        compact_m = {
+                            k: v for k, v in m.items()
+                            if k in ("title", "headings", "slide_titles", "sheets", "tool", "sample_entries")
+                        }
+                        if compact_m:
+                            meta_str = json.dumps(compact_m, ensure_ascii=False)[:260]
+                    except Exception:
+                        pass
+
+                rel_parent = ""
+                try:
+                    rp = os.path.relpath(os.path.dirname(r["path"]), root_path)
+                    if rp not in (".", ""):
+                        rel_parent = rp.replace("\\", "/")
+                except Exception:
+                    pass
+
                 batch_payload.append({
                     "id": int(r["id"]),
                     "name": r["name"],
                     "ext": r["extension"],
                     "cat": r["category"],
                     "title": r.get("ai_title") or r["stem"],
-                    "snippet": (r.get("extracted_text") or r.get("ai_summary") or "")[:300],
+                    "snippet": text_snip[:520],
+                    "meta": meta_str,
+                    "parent": rel_parent,
                     "hint_folder": hint_f,
                 })
-            # Chia lô 18 tệp/lần để ngữ cảnh LLM cục bộ vừa vặn, sắc bén và nhanh
-            chunk_sz = 18
-            for i in range(0, min(len(batch_payload), 90), chunk_sz):
-                chunk = batch_payload[i : i + chunk_sz]
-                decisions, m_used = self.ai_provider.architect_batch_llm(chunk, existing_list, learned_pairs)
-                if decisions:
-                    llm_overrides.update(decisions)
-                    used_model_label = f"LLM Cục bộ ({m_used})"
+
+            vision_used_count = 0
+            text_model_tag = ""
+
+            # 3a. Cloud Vision song song cho hình ảnh (nhìn trực tiếp ảnh Zalo, biên lai, chụp màn hình, sơ đồ!)
+            if vision_candidates:
+                if on_progress:
+                    on_progress(f"Cloud Vision ({live_status.label}) đang nhìn và đọc hiểu {len(vision_candidates)} hình ảnh…")
+
+                def _classify_img(item: tuple[dict, str, str]) -> tuple[int, dict | None]:
+                    row_i, h_folder, h_name = item
+                    meta_i = {}
+                    try:
+                        meta_i = json.loads(row_i.get("metadata_json") or "{}")
+                    except Exception:
+                        pass
+                    extra_txt = (row_i.get("extracted_text") or "").strip()
+                    if custom_instruction.strip():
+                        extra_txt = f"[Yêu cầu người dùng: {custom_instruction.strip()}]\n{extra_txt}"
+                    res = self.ai_provider.classify_single_file_llm(
+                        file_name=row_i["name"],
+                        extension=row_i["extension"],
+                        category="image",
+                        extracted_text=extra_txt,
+                        metadata=meta_i,
+                        existing_folders=existing_list,
+                        learned_rules=learned_pairs,
+                        offline_hint_folder=h_folder,
+                        offline_hint_name=h_name,
+                        file_path=row_i["path"],
+                    )
+                    return int(row_i["id"]), res
+
+                with ThreadPoolExecutor(max_workers=4) as pool:
+                    futs = [pool.submit(_classify_img, vc) for vc in vision_candidates]
+                    for fut in as_completed(futs):
+                        try:
+                            fid_i, res_i = fut.result()
+                            if res_i and res_i.get("folder"):
+                                llm_overrides[fid_i] = res_i
+                                vision_used_count += 1
+                                if not text_model_tag:
+                                    text_model_tag = str(res_i.get("model_used") or live_status.label)
+                        except Exception:
+                            pass
+
+            # 3b. Cloud AI Batch Architect cho toàn bộ tài liệu, mã nguồn, tệp nén, bộ cài (lô 20 tệp/lần)
+            if batch_payload:
+                chunk_sz = 20
+                chunks = [batch_payload[i : i + chunk_sz] for i in range(0, min(len(batch_payload), 240), chunk_sz)]
+                for c_idx, chunk in enumerate(chunks, start=1):
+                    if on_progress:
+                        on_progress(f"Cloud AI ({live_status.label}) đang đọc hiểu & thiết kế cấu trúc lô {c_idx}/{len(chunks)}…")
+                    decisions, m_used = self.ai_provider.architect_batch_llm(
+                        chunk,
+                        existing_list,
+                        learned_pairs,
+                        custom_instruction=custom_instruction,
+                    )
+                    if decisions:
+                        llm_overrides.update(decisions)
+                        text_model_tag = m_used
+
+            if llm_overrides:
+                base_tag = text_model_tag or live_status.label
+                if vision_used_count > 0 and "+vision" not in base_tag.lower():
+                    used_model_label = f"Cloud AI ({base_tag} + Vision {vision_used_count} ảnh)"
+                else:
+                    used_model_label = f"Cloud AI ({base_tag})"
 
         # Đếm mật độ nhóm để chỉ tách thư mục vai trò cấp 3 khi nhóm cấp 2 có >= 4 tệp
         sub_counts: Counter[tuple[str, str]] = Counter()
@@ -815,8 +916,29 @@ class SmartOrganizeEngine:
                 )
                 if new_name == r["name"] and (rename_generic_files or force_rename_all) and is_generic_filename(r["stem"]):
                     new_name, _ = self.suggest_filename(r, force_rename_all=force_rename_all)
-                conf = min(max(float(ov.get("confidence", 0.88)), 0.60), 0.97)
-                reason = str(ov.get("reason") or f"AI tổ chức vào '{matched_rel}'")[:120]
+                conf = min(max(float(ov.get("confidence", 0.90)), 0.60), 0.98)
+                reason = str(ov.get("reason") or f"Cloud AI tổ chức vào '{matched_rel}'")[:120]
+                # Lưu kết quả phân tích sâu từ Cloud AI ngược vào SQLite để Inspector & Tìm kiếm cũng hưởng lợi!
+                try:
+                    self.repo.save_ai_analysis(
+                        fid,
+                        {
+                            "title": str(ov.get("title") or r.get("ai_title") or Path(new_name).stem)[:140],
+                            "summary": str(r.get("ai_summary") or reason)[:300],
+                            "keywords": json.loads(r.get("ai_keywords_json") or "[]"),
+                            "topic": str(ov.get("topic") or Path(matched_rel).name)[:80],
+                            "project": str(r.get("ai_project") or ""),
+                            "subject": str(r.get("ai_subject") or ""),
+                            "version_label": str(r.get("ai_version") or ""),
+                            "doc_date": str(r.get("ai_doc_date") or ""),
+                            "suggested_folder": matched_rel,
+                            "suggested_name": new_name,
+                            "confidence": conf,
+                            "model_used": str(ov.get("model_used") or used_model_label),
+                        },
+                    )
+                except Exception:
+                    pass
             else:
                 parts = [top]
                 if sub:

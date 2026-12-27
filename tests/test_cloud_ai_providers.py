@@ -257,3 +257,167 @@ def test_smart_organize_uses_cloud_ai_and_falls_back_on_http_401(isolated_env):
         dec_fb = organizer.classify_incoming_file(row, str(ws), rename_generic=True, use_llm=True)
     assert dec_fb.model_used == "offline-nlp-v2"
     assert dec_fb.rel_folder
+
+
+def test_build_plan_uses_gemini_vision_and_custom_instruction(isolated_env):
+    ws: Path = isolated_env["workspace"]
+    root_id = isolated_env["root_id"]
+    indexer = isolated_env["indexer"]
+    organizer = isolated_env["organizer"]
+    ai_provider = isolated_env["ai_provider"]
+
+    # Tạo 1 ảnh không có OCR + 1 tài liệu văn bản mới
+    img = ws / "z5999111222333_receipt.png"
+    Image.new("RGB", (640, 480), color=(245, 245, 250)).save(img)
+    doc = ws / "Document (88).txt"
+    doc.write_text("Ghi chú chiến lược sản phẩm Q4 và kế hoạch ra mắt tính năng AI.", encoding="utf-8")
+
+    indexer.index_root(root_id, str(ws), run_ocr=False, use_llm=False)
+
+    ai_provider.config.provider = "gemini"
+    ai_provider.config.gemini_enabled = True
+    ai_provider.config.gemini_consent_given = True
+    ai_provider.config.gemini_model = "gemini-2.5-flash"
+    ai_provider.config.enable_cloud_vision = True
+    ai_provider._api_key_getter = lambda: "AIza-fake-key-test"
+    ai_provider.probe_status(force=True)
+
+    img_row = isolated_env["repo"].get_file_by_path(str(img))
+    doc_row = isolated_env["repo"].get_file_by_path(str(doc))
+    assert img_row is not None and doc_row is not None
+
+    progress_msgs: list[str] = []
+    saw_vision_payload = False
+    saw_custom_instruction = False
+
+    def _fake_post(url, *, json=None, headers=None, timeout=None):
+        nonlocal saw_vision_payload, saw_custom_instruction
+        parts = json["contents"][0]["parts"]
+        user_txt = "".join(p.get("text", "") for p in parts)
+        if any("inline_data" in p for p in parts):
+            saw_vision_payload = True
+            ans = {
+                "folder_parts": ["Tài chính", "Biên lai ngân hàng"],
+                "filename": "Bien lai chuyen khoan Techcombank.png",
+                "topic": "Biên lai ngân hàng",
+                "confidence": 0.96,
+                "reason": "Gemini Vision nhận diện ảnh biên lai",
+            }
+            return _mock_response(200, {"candidates": [{"content": {"parts": [{"text": __import__('json').dumps(ans, ensure_ascii=False)}]}}]})
+
+        if "Tách riêng biên lai ngân hàng" in user_txt:
+            saw_custom_instruction = True
+        ans = {
+            "plan": [
+                {
+                    "id": int(doc_row["id"]),
+                    "folder_parts": ["Công việc", "Chiến lược sản phẩm"],
+                    "filename": "Chien luoc san pham Q4.txt",
+                    "topic": "Chiến lược sản phẩm",
+                    "confidence": 0.94,
+                    "reason": "Gemini đọc nội dung chiến lược Q4",
+                }
+            ]
+        }
+        return _mock_response(200, {"candidates": [{"content": {"parts": [{"text": __import__('json').dumps(ans, ensure_ascii=False)}]}}]})
+
+    with patch("gon_ai.ai.provider.httpx.post", side_effect=_fake_post):
+        plan = organizer.build_plan(
+            root_id,
+            rename_generic_files=True,
+            use_llm=True,
+            custom_instruction="Tách riêng biên lai ngân hàng",
+            on_progress=progress_msgs.append,
+        )
+
+    assert saw_vision_payload is True
+    assert saw_custom_instruction is True
+    assert "Cloud AI" in plan.model_used
+    assert "LLM Cục bộ" not in plan.model_used
+    assert len(progress_msgs) >= 2
+
+    by_id = {it.file_id: it for it in plan.items}
+    assert by_id[int(img_row["id"])].target_rel_folder == r"Tài chính\Biên lai ngân hàng"
+    assert by_id[int(doc_row["id"])].target_rel_folder == r"Công việc\Chiến lược sản phẩm"
+    assert by_id[int(doc_row["id"])].new_name == "Chien luoc san pham Q4.txt"
+
+    # Kiểm tra kết quả Gemini đã được lưu ngược vào bảng file_ai_analysis
+    refreshed_doc = isolated_env["repo"].get_file_by_id(int(doc_row["id"]))
+    assert refreshed_doc["ai_topic"] == "Chiến lược sản phẩm"
+
+
+def test_ai_junk_auditor_respects_user_keep_instruction_and_safety(isolated_env):
+    ws: Path = isolated_env["workspace"]
+    root_id = isolated_env["root_id"]
+    indexer = isolated_env["indexer"]
+    dup_det = isolated_env["dup"]
+    junk_det = isolated_env["junk"]
+    ai_provider = isolated_env["ai_provider"]
+    junk_det.ai_provider = ai_provider
+
+    indexer.index_root(root_id, str(ws), run_ocr=False, use_llm=False)
+    dup_det.scan_all()
+
+    ai_provider.config.provider = "gemini"
+    ai_provider.config.gemini_enabled = True
+    ai_provider.config.gemini_consent_given = True
+    ai_provider.config.gemini_model = "gemini-2.5-flash"
+    ai_provider._api_key_getter = lambda: "AIza-fake-key-test"
+    ai_provider.probe_status(force=True)
+
+    saw_instruction = False
+
+    def _fake_audit(url, *, json=None, headers=None, timeout=None):
+        nonlocal saw_instruction
+        user_txt = json["contents"][0]["parts"][0]["text"]
+        if "Giữ lại bộ cài VSCode" in user_txt:
+            saw_instruction = True
+        import json as _j
+        # Phân tích danh sách payload gửi vào để trả về verdict thực tế theo tên tệp
+        marker = "Danh sách mục nghi rác cần thẩm định:\n"
+        cands = _j.loads(user_txt.split(marker, 1)[1])
+        items = []
+        for c in cands:
+            if "vscode" in c["name"].lower():
+                items.append({
+                    "idx": c["idx"],
+                    "verdict": "keep",
+                    "reason": "Giữ lại bộ cài VSCode theo đúng yêu cầu người dùng",
+                    "action": "Giữ lại theo yêu cầu",
+                    "confidence": 0.97,
+                })
+            elif c["tier"] == 2 and c["cat"] in ("old_log", "duplicate_archive"):
+                items.append({
+                    "idx": c["idx"],
+                    "verdict": "clean",
+                    "reason": "Tệp log/nén cũ dư thừa an toàn chuyển Thùng rác",
+                    "action": "AI xác nhận → Thùng rác",
+                    "confidence": 0.94,
+                })
+            else:
+                items.append({
+                    "idx": c["idx"],
+                    "verdict": "clean" if c["tier"] == 1 else "review",
+                    "reason": "Đã xác minh bằng chứng thực tế",
+                    "action": "Chuyển Thùng rác" if c["tier"] == 1 else "Xem lại",
+                    "confidence": 0.92,
+                })
+        body = {"summary": "AI đã thẩm định xong và giữ lại VSCode theo yêu cầu của bạn.", "items": items}
+        return _mock_response(200, {"candidates": [{"content": {"parts": [{"text": _j.dumps(body, ensure_ascii=False)}]}}]})
+
+    with patch("gon_ai.ai.provider.httpx.post", side_effect=_fake_audit):
+        findings = junk_det.analyze(use_llm=True, custom_instruction="Giữ lại bộ cài VSCode")
+
+    assert saw_instruction is True
+    assert "Cloud AI" in junk_det.last_ai_model
+    assert "VSCode" in junk_det.last_ai_summary
+
+    by_name = {f.file_name.lower(): f for f in findings}
+    vscode_matches = [f for n, f in by_name.items() if "vscode" in n]
+    assert len(vscode_matches) >= 1
+    for vf in vscode_matches:
+        assert vf.tier == 3
+        assert vf.reclaimable_bytes == 0
+        assert "[AI giữ lại]" in vf.reason
+
+
