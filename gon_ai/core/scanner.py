@@ -97,7 +97,15 @@ class FileScanner:
     - Ghi DB theo lô 400 bản ghi để chịu tải hàng trăm nghìn file mượt mà.
     """
 
-    BATCH_SIZE = 400
+    BATCH_SIZE = 1000
+
+    # Các thư mục kho nội bộ / thư viện phụ thuộc / cache build nặng hàng vạn tệp mà AI không cần quét sâu
+    _FAST_SKIP_DIR_NAMES: frozenset[str] = frozenset({
+        ".git", ".hg", ".svn", "node_modules", ".venv", "venv",
+        "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox",
+        ".gradle", ".dart_tool", ".next", ".nuxt", ".parcel-cache",
+        "site-packages", "$recycle.bin", "system volume information", "windowsapps",
+    })
 
     def __init__(
         self,
@@ -194,6 +202,9 @@ class FileScanner:
 
                         try:
                             if entry.is_dir(follow_symlinks=False):
+                                if entry.name.lower() in self._FAST_SKIP_DIR_NAMES:
+                                    progress.skipped_protected += 1
+                                    continue
                                 d_ident = get_dir_identity(entry_path)
                                 if d_ident is not None:
                                     if d_ident in visited_dir_ids:

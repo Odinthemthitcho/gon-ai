@@ -49,9 +49,9 @@ class ExtractedContent:
 
 
 def compute_image_dhash(pil_img, hash_size: int = 8) -> str:
-    """Tính perceptual difference hash (dHash 64-bit) để phát hiện ảnh gần giống nhau."""
+    """Tính perceptual difference hash (dHash 64-bit) siêu nhanh bằng BILINEAR."""
     from PIL import Image
-    gray = pil_img.convert("L").resize((hash_size + 1, hash_size), Image.Resampling.LANCZOS)
+    gray = pil_img.convert("L").resize((hash_size + 1, hash_size), Image.Resampling.BILINEAR)
     pixels = list(gray.get_flattened_data()) if hasattr(gray, "get_flattened_data") else list(gray.getdata())
     bits = []
     for row in range(hash_size):
@@ -88,7 +88,7 @@ class ContentExtractor:
         self.ocr = ocr or OCREngine(enabled=True)
         self.max_file_bytes = max_file_mb * 1024 * 1024
 
-    def extract(self, file_path: str | Path, *, run_ocr: bool = True) -> ExtractedContent:
+    def extract(self, file_path: str | Path, *, run_ocr: bool = True, fast_mode: bool = False) -> ExtractedContent:
         p = Path(file_path)
         if not p.is_file():
             return ExtractedContent(status="error", error="Tệp không tồn tại.")
@@ -108,7 +108,7 @@ class ContentExtractor:
 
         try:
             if ext == ".pdf":
-                res = self._extract_pdf(p, run_ocr=run_ocr)
+                res = self._extract_pdf(p, run_ocr=(run_ocr and not fast_mode), max_pages_cap=(8 if fast_mode else 40))
             elif ext == ".docx":
                 res = self._extract_docx(p)
             elif ext == ".xlsx":
@@ -116,21 +116,22 @@ class ContentExtractor:
             elif ext == ".pptx":
                 res = self._extract_pptx(p)
             elif ext in _IMAGE_EXTS:
-                res = self._extract_image(p, run_ocr=run_ocr)
+                res = self._extract_image(p, run_ocr=(run_ocr and not fast_mode), size_bytes=size, fast_mode=fast_mode)
             elif ext in _LTSPICE_EXTS:
                 res = self._extract_ltspice(p)
             elif ext in _CAD_TEXT_EXTS:
                 res = self._extract_cad(p)
             elif ext in _ARCHIVE_EXTS:
-                res = self._extract_archive(p)
+                res = self._extract_archive(p, fast_mode=fast_mode, size_bytes=size)
             elif ext in _AUDIO_VIDEO_EXTS:
                 res = self._extract_media(p)
             elif ext in _TEXT_EXTS:
+                read_cap = 32_768 if fast_mode else 250_000
                 if size > self.max_file_bytes:
-                    txt = _read_text_safe(p, max_bytes=200_000)
+                    txt = _read_text_safe(p, max_bytes=read_cap)
                     res = ExtractedContent(text=txt, metadata={"truncated": True, "size_bytes": size}, status="partial")
                 else:
-                    res = self._extract_text_or_code(p, ext)
+                    res = self._extract_text_or_code(p, ext, max_bytes=read_cap)
             else:
                 res = ExtractedContent(
                     metadata={"extension": ext, "size_bytes": size},
@@ -141,7 +142,7 @@ class ContentExtractor:
             res = ExtractedContent(status="error", error=str(exc))
 
         if res.text:
-            res.text = res.text[:150_000]
+            res.text = res.text[: (40_000 if fast_mode else 150_000)]
             res.content_hash = hashlib.sha256(res.text.encode("utf-8", errors="ignore")).hexdigest()[:32]
         return res
 
@@ -153,8 +154,8 @@ class ContentExtractor:
             status="ok",
         )
 
-    def _extract_text_or_code(self, p: Path, ext: str) -> ExtractedContent:
-        txt = _read_text_safe(p, max_bytes=250_000)
+    def _extract_text_or_code(self, p: Path, ext: str, *, max_bytes: int = 250_000) -> ExtractedContent:
+        txt = _read_text_safe(p, max_bytes=max_bytes)
         meta: dict = {"lines": txt.count("\n") + 1, "extension": ext}
         if ext == ".ipynb":
             try:
@@ -261,7 +262,7 @@ class ContentExtractor:
         }
         return ExtractedContent(text="\n\n".join(parts), metadata=meta, status="ok")
 
-    def _extract_pdf(self, p: Path, *, run_ocr: bool = True) -> ExtractedContent:
+    def _extract_pdf(self, p: Path, *, run_ocr: bool = True, max_pages_cap: int = 40) -> ExtractedContent:
         import pymupdf
         from PIL import Image
 
@@ -271,7 +272,7 @@ class ContentExtractor:
         with pymupdf.open(str(p)) as doc:
             page_count = len(doc)
             raw_meta = doc.metadata or {}
-            max_pages = min(page_count, 40)
+            max_pages = min(page_count, max_pages_cap)
             for idx in range(max_pages):
                 page = doc[idx]
                 txt = (page.get_text("text") or "").strip()
@@ -301,33 +302,38 @@ class ContentExtractor:
             }
         return ExtractedContent(text="\n\n".join(parts), ocr_used=ocr_used, metadata=meta, status="ok")
 
-    def _extract_image(self, p: Path, *, run_ocr: bool = True) -> ExtractedContent:
+    def _extract_image(self, p: Path, *, run_ocr: bool = True, size_bytes: int = 0, fast_mode: bool = False) -> ExtractedContent:
         from PIL import ExifTags, Image
 
         meta: dict = {}
         dhash = ""
+        is_tiny_icon = 0 < size_bytes < 6144
         with Image.open(p) as img:
             meta["width"] = img.width
             meta["height"] = img.height
             meta["format"] = img.format or p.suffix.upper().lstrip(".")
             meta["mode"] = img.mode
-            try:
-                dhash = compute_image_dhash(img)
-            except Exception:
-                dhash = ""
-            try:
-                exif = img.getexif()
-                if exif:
-                    for tag_id, val in exif.items():
-                        tag_name = ExifTags.TAGS.get(tag_id, str(tag_id))
-                        if tag_name in ("DateTime", "DateTimeOriginal", "Make", "Model", "Software"):
-                            meta[tag_name] = str(val)[:120]
-            except Exception:
-                pass
+            if img.width < 80 and img.height < 80:
+                is_tiny_icon = True
+            if not (fast_mode and is_tiny_icon):
+                try:
+                    dhash = compute_image_dhash(img)
+                except Exception:
+                    dhash = ""
+            if not is_tiny_icon:
+                try:
+                    exif = img.getexif()
+                    if exif:
+                        for tag_id, val in exif.items():
+                            tag_name = ExifTags.TAGS.get(tag_id, str(tag_id))
+                            if tag_name in ("DateTime", "DateTimeOriginal", "Make", "Model", "Software"):
+                                meta[tag_name] = str(val)[:120]
+                except Exception:
+                    pass
 
         ocr_text = ""
         ocr_used = False
-        if run_ocr and self.ocr.is_available():
+        if run_ocr and not is_tiny_icon and self.ocr.is_available():
             ocr_text, ocr_used = self.ocr.extract_text_from_image_path(p)
 
         return ExtractedContent(
@@ -420,12 +426,17 @@ class ContentExtractor:
 
         return ExtractedContent(text="\n".join(summary), metadata=meta, status="ok")
 
-    def _extract_archive(self, p: Path) -> ExtractedContent:
+    def _extract_archive(self, p: Path, *, fast_mode: bool = False, size_bytes: int = 0) -> ExtractedContent:
         """Liệt kê nội dung bên trong file ZIP, 7Z, RAR, TAR mà KHÔNG giải nén ra đĩa."""
         ext = p.suffix.lower()
         entries: list[str] = []
         total_uncompressed = 0
         meta: dict = {"archive_type": ext.lstrip(".")}
+
+        # Ở chế độ quét nhanh lô lớn: không đọc giải nén tuần tự các tệp tar.gz/7z > 25 MB để tránh nghẽn đĩa
+        if fast_mode and ext != ".zip" and size_bytes > 25 * 1024 * 1024:
+            meta["skipped_large_stream"] = True
+            return ExtractedContent(text=f"Tệp nén lớn {p.name}", metadata=meta, status="partial")
 
         if ext == ".zip":
             with zipfile.ZipFile(p, "r") as zf:

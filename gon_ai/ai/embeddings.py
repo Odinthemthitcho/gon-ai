@@ -71,7 +71,7 @@ class SemanticSearchEngine:
         project = row.get("ai_project", "") or ""
         subject = row.get("ai_subject", "") or ""
         summary = row.get("ai_summary", "") or ""
-        raw_text = (row.get("extracted_text", "") or "")[:4000]
+        raw_text = (row.get("extracted_text", "") or "")[:1600]
         try:
             kws = " ".join(json.loads(row.get("ai_keywords_json") or "[]"))
         except Exception:
@@ -79,7 +79,7 @@ class SemanticSearchEngine:
         # Lặp lại nhẹ các trường tiêu đề/dự án/chủ đề để tăng trọng số ngữ nghĩa
         combined = f"{name} {title} {title} {project} {project} {subject} {subject} {topic} {kws} {summary} {raw_text}"
         # Gắn thêm phiên bản không dấu để tìm tiếng Việt không dấu <-> có dấu cực chuẩn
-        ascii_fold = strip_vietnamese_accents(combined[:2500])
+        ascii_fold = strip_vietnamese_accents(combined[:1000])
         return f"{combined} {ascii_fold}"
 
     def rebuild_index(self) -> int:
@@ -157,17 +157,16 @@ class SemanticSearchEngine:
                 log.debug("FAISS fallback to NumPy cosine: %s", exc)
                 self._faiss_index = None
 
-            # Lưu vector nén xuống SQLite để tái sử dụng / thống kê
+            # Lưu vector nén xuống SQLite theo lô executemany siêu nhanh
             with self.db.transaction() as conn:
                 conn.execute("DELETE FROM file_embeddings WHERE model_name = ?", (self.MODEL_NAME,))
-                for fid, row_vec in zip(self._doc_ids, dense):
-                    conn.execute(
-                        """
-                        INSERT OR REPLACE INTO file_embeddings(file_id, model_name, dim, vector_blob)
-                        VALUES (?, ?, ?, ?)
-                        """,
-                        (fid, self.MODEL_NAME, int(dim), row_vec.tobytes()),
-                    )
+                conn.executemany(
+                    """
+                    INSERT OR REPLACE INTO file_embeddings(file_id, model_name, dim, vector_blob)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    [(fid, self.MODEL_NAME, int(dim), row_vec.tobytes()) for fid, row_vec in zip(self._doc_ids, dense)],
+                )
 
             self._is_built = True
             return len(self._doc_ids)
